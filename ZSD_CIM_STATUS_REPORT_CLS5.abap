@@ -1,0 +1,592 @@
+*&---------------------------------------------------------------------*
+*& Include ZSD_CIM_STATUS_REPORT_CLS
+*&---------------------------------------------------------------------*
+
+INTERFACE lif_cim_types.
+  TYPES:
+    ty_r_matnr TYPE RANGE OF zsd_cil-matnr,
+    ty_r_hbol  TYPE RANGE OF zsd_manifest_l-hbol,
+
+    BEGIN OF ty_s_invoice_line,
+      ci_no    TYPE zsd_cil-ci_no,
+      ci_lno   TYPE zsd_cil-ci_lno,
+      ebeln    TYPE zsd_cil-ebeln,
+      ebelp    TYPE zsd_cil-ebelp,
+      matnr    TYPE zsd_cil-matnr,
+      meins    TYPE zsd_cil-meins,
+      qty      TYPE zsd_cil-qty,
+      price    TYPE zsd_cil-price,
+      po_menge TYPE ekpo-menge,    " Order unit
+      umrez    TYPE ekpo-umrez,
+      umren    TYPE ekpo-umren,
+      lifnr    TYPE ekko-lifnr,
+      waers    TYPE ekko-waers,
+      mfrpn    TYPE mara-mfrpn,
+    END OF ty_s_invoice_line,
+    ty_t_invoice_line TYPE SORTED TABLE OF ty_s_invoice_line
+                      WITH NON-UNIQUE KEY ci_no ci_lno,
+
+    BEGIN OF ty_s_manifest,
+      ci   TYPE zsd_manifest_l-ci,
+      mbol TYPE zsd_manifest_l-mbol,
+      hbol TYPE zsd_manifest_l-hbol,
+    END OF ty_s_manifest,
+    ty_t_manifest TYPE SORTED TABLE OF ty_s_manifest
+                  WITH NON-UNIQUE KEY ci,
+
+    BEGIN OF ty_s_transport,
+      ci_no       TYPE zmm_tr_rec-ci_no,
+      ci_lno      TYPE zmm_tr_rec-ci_lno,
+      mblnr       TYPE zmm_tr_rec-mblnr,
+      mjahr       TYPE zmm_tr_rec-mjahr,
+      zeile       TYPE zmm_tr_rec-zeile,
+      transportid TYPE zmm_tr_rec-transportid,
+      price       TYPE zmm_tr_rec-price,
+    END OF ty_s_transport,
+    ty_t_transport TYPE SORTED TABLE OF ty_s_transport
+                   WITH NON-UNIQUE KEY ci_no ci_lno mblnr mjahr zeile,
+
+    BEGIN OF ty_s_gr_qty,
+      mblnr TYPE mseg-mblnr,
+      mjahr TYPE mseg-mjahr,
+      zeile TYPE mseg-zeile,
+      menge TYPE mseg-menge,       " Base unit, negative for credit lines
+    END OF ty_s_gr_qty,
+    ty_t_gr_qty TYPE HASHED TABLE OF ty_s_gr_qty
+                WITH UNIQUE KEY mblnr mjahr zeile,
+
+    BEGIN OF ty_s_output,
+      ci_no           TYPE zsd_cil-ci_no,
+      ci_lno          TYPE zsd_cil-ci_lno,
+      mblnr           TYPE mseg-mblnr,
+      mjahr           TYPE mseg-mjahr,
+      zeile           TYPE mseg-zeile,
+      ebeln           TYPE zsd_cil-ebeln,
+      ebelp           TYPE zsd_cil-ebelp,
+      matnr           TYPE zsd_cil-matnr,
+      mfrpn           TYPE mara-mfrpn,
+      lifnr           TYPE ekko-lifnr,
+      mbol            TYPE zsd_manifest_l-mbol,
+      hbol            TYPE zsd_manifest_l-hbol,
+      transportid     TYPE zmm_tr_rec-transportid,
+      meins           TYPE zsd_cil-meins,
+      po_qty          TYPE ekpo-menge,
+      rec_qty         TYPE mseg-menge,
+      pend_rec_qty    TYPE ekpo-menge,
+      waers           TYPE ekko-waers,
+      inv_val         TYPE ekpo-netwr,
+      tot_inv_val_rec TYPE ekpo-netwr,
+    END OF ty_s_output,
+    ty_t_output TYPE STANDARD TABLE OF ty_s_output WITH EMPTY KEY.
+ENDINTERFACE.
+
+CLASS lcx_cim_report DEFINITION FINAL INHERITING FROM cx_static_check.
+  PUBLIC SECTION.
+    CONSTANTS: BEGIN OF c_severity,
+                 error   TYPE symsgty VALUE 'E',
+                 warning TYPE symsgty VALUE 'W',
+               END OF c_severity.
+
+    DATA: message_text TYPE string  READ-ONLY,
+          severity     TYPE symsgty READ-ONLY.
+
+    METHODS:
+      constructor
+        IMPORTING
+          im_text     TYPE csequence
+          im_severity TYPE symsgty DEFAULT c_severity-error
+          im_previous TYPE REF TO cx_root OPTIONAL,
+      if_message~get_text REDEFINITION.
+ENDCLASS.
+
+CLASS lcl_cim_repository DEFINITION FINAL.
+  PUBLIC SECTION.
+    METHODS:
+      select_invoice_lines
+        IMPORTING im_r_matnr      TYPE lif_cim_types=>ty_r_matnr
+                  im_r_hbol       TYPE lif_cim_types=>ty_r_hbol
+        RETURNING VALUE(re_lines) TYPE lif_cim_types=>ty_t_invoice_line,
+      select_manifests
+        IMPORTING im_r_hbol           TYPE lif_cim_types=>ty_r_hbol
+                  im_lines            TYPE lif_cim_types=>ty_t_invoice_line
+        RETURNING VALUE(re_manifests) TYPE lif_cim_types=>ty_t_manifest,
+      select_transport_records
+        IMPORTING im_lines             TYPE lif_cim_types=>ty_t_invoice_line
+        RETURNING VALUE(re_transports) TYPE lif_cim_types=>ty_t_transport,
+      select_received_quantities
+        IMPORTING im_transports        TYPE lif_cim_types=>ty_t_transport
+        RETURNING VALUE(re_quantities) TYPE lif_cim_types=>ty_t_gr_qty.
+
+  PRIVATE SECTION.
+    TYPES: BEGIN OF ty_s_mseg,
+             mblnr TYPE mseg-mblnr,
+             mjahr TYPE mseg-mjahr,
+             zeile TYPE mseg-zeile,
+             shkzg TYPE mseg-shkzg,
+             menge TYPE mseg-menge,
+           END OF ty_s_mseg,
+           ty_t_mseg TYPE STANDARD TABLE OF ty_s_mseg WITH EMPTY KEY.
+
+    CONSTANTS c_shkzg_credit TYPE mseg-shkzg VALUE 'H'.
+ENDCLASS.
+
+CLASS lcl_cim_status_service DEFINITION FINAL.
+  PUBLIC SECTION.
+    CLASS-METHODS check_selection
+      IMPORTING im_r_matnr TYPE lif_cim_types=>ty_r_matnr
+                im_r_hbol  TYPE lif_cim_types=>ty_r_hbol
+      RAISING   lcx_cim_report.
+
+    METHODS:
+      constructor,
+      get_status
+        IMPORTING im_r_matnr       TYPE lif_cim_types=>ty_r_matnr
+                  im_r_hbol        TYPE lif_cim_types=>ty_r_hbol
+        RETURNING VALUE(re_output) TYPE lif_cim_types=>ty_t_output
+        RAISING   lcx_cim_report.
+
+  PRIVATE SECTION.
+    DATA rf_repository TYPE REF TO lcl_cim_repository.
+
+    METHODS:
+      build_output
+        IMPORTING im_lines         TYPE lif_cim_types=>ty_t_invoice_line
+                  im_manifests     TYPE lif_cim_types=>ty_t_manifest
+                  im_transports    TYPE lif_cim_types=>ty_t_transport
+                  im_quantities    TYPE lif_cim_types=>ty_t_gr_qty
+        RETURNING VALUE(re_output) TYPE lif_cim_types=>ty_t_output,
+      po_qty_in_base_unit
+        IMPORTING im_line       TYPE lif_cim_types=>ty_s_invoice_line
+        RETURNING VALUE(re_qty) TYPE ekpo-menge.
+ENDCLASS.
+
+CLASS lcl_alv_view DEFINITION FINAL.
+  PUBLIC SECTION.
+    CLASS-METHODS:
+      get_default_variant
+        RETURNING VALUE(re_variant) TYPE slis_vari,
+      select_variant
+        IMPORTING im_current        TYPE slis_vari
+        RETURNING VALUE(re_variant) TYPE slis_vari.
+
+    METHODS display
+      IMPORTING im_variant TYPE slis_vari
+      CHANGING  ch_output  TYPE lif_cim_types=>ty_t_output
+      RAISING   cx_salv_error.
+
+  PRIVATE SECTION.
+    TYPES: BEGIN OF ty_s_column_setting,
+             name     TYPE lvc_fname,
+             short    TYPE scrtext_s,
+             medium   TYPE scrtext_m,
+             long     TYPE scrtext_l,
+             qty_ref  TYPE lvc_fname,
+             curr_ref TYPE lvc_fname,
+           END OF ty_s_column_setting,
+           ty_t_column_setting TYPE STANDARD TABLE OF ty_s_column_setting WITH EMPTY KEY,
+           ty_t_fname          TYPE STANDARD TABLE OF lvc_fname WITH EMPTY KEY.
+
+    CLASS-METHODS get_layout_key
+      RETURNING VALUE(re_key) TYPE salv_s_layout_key.
+
+    METHODS:
+      configure_layout
+        IMPORTING im_alv     TYPE REF TO cl_salv_table
+                  im_variant TYPE slis_vari,
+      configure_display
+        IMPORTING im_alv TYPE REF TO cl_salv_table,
+      configure_columns
+        IMPORTING im_columns TYPE REF TO cl_salv_columns_table
+        RAISING   cx_salv_error.
+ENDCLASS.
+
+" Entry point called by the main program; the only class that reads
+" selection-screen fields.
+CLASS lcl_cim_status_report DEFINITION FINAL CREATE PRIVATE.
+  PUBLIC SECTION.
+    CLASS-METHODS get_instance
+      RETURNING VALUE(re_instance) TYPE REF TO lcl_cim_status_report.
+
+    METHODS:
+      set_default_layout,
+      f4_layout,
+      validate_selection,
+      run.
+
+  PRIVATE SECTION.
+    CONSTANTS: BEGIN OF c_ucomm,
+                 execute       TYPE syucomm VALUE 'ONLI',
+                 execute_print TYPE syucomm VALUE 'PRIN',
+                 background    TYPE syucomm VALUE 'SJOB',
+               END OF c_ucomm.
+
+    CLASS-DATA rf_instance TYPE REF TO lcl_cim_status_report.
+ENDCLASS.
+
+CLASS lcx_cim_report IMPLEMENTATION.
+
+  METHOD constructor.
+    super->constructor( previous = im_previous ).
+    message_text = im_text.
+    severity     = im_severity.
+  ENDMETHOD.
+
+  METHOD if_message~get_text.
+    result = message_text.
+  ENDMETHOD.
+
+ENDCLASS.
+
+CLASS lcl_cim_repository IMPLEMENTATION.
+
+  METHOD select_invoice_lines.
+    " Joins are 1:1 on full primary keys, so no row multiplication
+    IF im_r_hbol IS INITIAL.
+      SELECT c~ci_no, c~ci_lno, c~ebeln, c~ebelp, c~matnr, c~meins,
+             c~qty, c~price,
+             p~menge AS po_menge, p~umrez, p~umren,
+             k~lifnr, k~waers,
+             m~mfrpn
+        FROM zsd_cil AS c
+          LEFT OUTER JOIN ekpo AS p ON  p~ebeln = c~ebeln
+                                    AND p~ebelp = c~ebelp
+          LEFT OUTER JOIN ekko AS k ON  k~ebeln = c~ebeln
+          LEFT OUTER JOIN mara AS m ON  m~matnr = c~matnr
+        WHERE c~matnr IN @im_r_matnr
+        INTO CORRESPONDING FIELDS OF TABLE @re_lines.
+    ELSE.
+      SELECT c~ci_no, c~ci_lno, c~ebeln, c~ebelp, c~matnr, c~meins,
+             c~qty, c~price,
+             p~menge AS po_menge, p~umrez, p~umren,
+             k~lifnr, k~waers,
+             m~mfrpn
+        FROM zsd_cil AS c
+          LEFT OUTER JOIN ekpo AS p ON  p~ebeln = c~ebeln
+                                    AND p~ebelp = c~ebelp
+          LEFT OUTER JOIN ekko AS k ON  k~ebeln = c~ebeln
+          LEFT OUTER JOIN mara AS m ON  m~matnr = c~matnr
+        WHERE c~matnr IN @im_r_matnr
+          AND c~ci_no IN ( SELECT ci FROM zsd_manifest_l
+                             WHERE hbol IN @im_r_hbol )
+        INTO CORRESPONDING FIELDS OF TABLE @re_lines.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD select_manifests.
+    TYPES: BEGIN OF ty_s_ci,
+             ci TYPE zsd_manifest_l-ci,
+           END OF ty_s_ci.
+    DATA t_ci TYPE SORTED TABLE OF ty_s_ci WITH UNIQUE KEY ci.
+
+    LOOP AT im_lines ASSIGNING FIELD-SYMBOL(<w_line>) WHERE ci_no IS NOT INITIAL.
+      INSERT VALUE #( ci = <w_line>-ci_no ) INTO TABLE t_ci.
+    ENDLOOP.
+
+    IF t_ci IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    SELECT ci, mbol, hbol
+      FROM zsd_manifest_l
+      FOR ALL ENTRIES IN @t_ci
+      WHERE ci   =  @t_ci-ci
+        AND hbol IN @im_r_hbol
+      INTO TABLE @re_manifests.
+  ENDMETHOD.
+
+  METHOD select_transport_records.
+    IF im_lines IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    SELECT ci_no, ci_lno, mblnr, mjahr, zeile, transportid, price
+      FROM zmm_tr_rec
+      FOR ALL ENTRIES IN @im_lines
+      WHERE ci_no  = @im_lines-ci_no
+        AND ci_lno = @im_lines-ci_lno
+      INTO TABLE @re_transports.
+  ENDMETHOD.
+
+  METHOD select_received_quantities.
+    DATA t_mseg TYPE ty_t_mseg.
+
+    IF im_transports IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    " Each ZMM_TR_REC entry points to exactly one MSEG line (full primary key)
+    SELECT mblnr, mjahr, zeile, shkzg, menge
+      FROM mseg
+      FOR ALL ENTRIES IN @im_transports
+      WHERE mblnr = @im_transports-mblnr
+        AND mjahr = @im_transports-mjahr
+        AND zeile = @im_transports-zeile
+      INTO TABLE @t_mseg.
+
+    LOOP AT t_mseg ASSIGNING FIELD-SYMBOL(<w_mseg>).
+      INSERT VALUE #( mblnr = <w_mseg>-mblnr
+                      mjahr = <w_mseg>-mjahr
+                      zeile = <w_mseg>-zeile
+                      menge = COND #( WHEN <w_mseg>-shkzg = c_shkzg_credit
+                                      THEN 0 - <w_mseg>-menge
+                                      ELSE <w_mseg>-menge ) ) INTO TABLE re_quantities.
+    ENDLOOP.
+  ENDMETHOD.
+
+ENDCLASS.
+
+CLASS lcl_cim_status_service IMPLEMENTATION.
+
+  METHOD constructor.
+    rf_repository = NEW #( ).
+  ENDMETHOD.
+
+  METHOD check_selection.
+    " Without either criterion the whole of ZSD_CIL would be read
+    IF im_r_matnr IS INITIAL AND im_r_hbol IS INITIAL.
+      RAISE EXCEPTION TYPE lcx_cim_report
+        EXPORTING
+          im_text = 'Please enter either Material Number or House Bill of Lading.'(e01).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD get_status.
+    " Repeated here for SUBMIT / background, where the screen check is skipped
+    check_selection( im_r_matnr = im_r_matnr
+                     im_r_hbol  = im_r_hbol ).
+
+    DATA(t_lines) = rf_repository->select_invoice_lines( im_r_matnr = im_r_matnr
+                                                         im_r_hbol  = im_r_hbol ).
+    IF t_lines IS INITIAL.
+      RAISE EXCEPTION TYPE lcx_cim_report
+        EXPORTING
+          im_text     = 'No records found for the given selection criteria.'(w01)
+          im_severity = lcx_cim_report=>c_severity-warning.
+    ENDIF.
+
+    DATA(t_transports) = rf_repository->select_transport_records( t_lines ).
+    DATA(t_quantities) = rf_repository->select_received_quantities( t_transports ).
+    DATA(t_manifests)  = rf_repository->select_manifests( im_r_hbol = im_r_hbol
+                                                          im_lines  = t_lines ).
+
+    re_output = build_output( im_lines      = t_lines
+                              im_manifests  = t_manifests
+                              im_transports = t_transports
+                              im_quantities = t_quantities ).
+  ENDMETHOD.
+
+  METHOD build_output.
+    " One row per receipt (ZMM_TR_REC entry); a CI line without receipts
+    " gets one row. CI-line values are set on its first row only, so ALV
+    " totals are not multiplied by the number of receipts.
+    DATA: w_ci_line     TYPE lif_cim_types=>ty_s_output,
+          w_output      TYPE lif_cim_types=>ty_s_output,
+          lv_first_row  TYPE i,
+          lv_rec_qty_ci TYPE mseg-menge.
+
+    LOOP AT im_lines ASSIGNING FIELD-SYMBOL(<w_line>).
+      w_ci_line = VALUE #( ci_no  = <w_line>-ci_no
+                           ci_lno = <w_line>-ci_lno
+                           ebeln  = <w_line>-ebeln
+                           ebelp  = <w_line>-ebelp
+                           matnr  = <w_line>-matnr
+                           mfrpn  = <w_line>-mfrpn
+                           lifnr  = <w_line>-lifnr
+                           meins  = <w_line>-meins
+                           waers  = <w_line>-waers ).
+
+      READ TABLE im_manifests ASSIGNING FIELD-SYMBOL(<w_manifest>)
+        WITH TABLE KEY ci = <w_line>-ci_no.
+      IF sy-subrc = 0.
+        w_ci_line-mbol = <w_manifest>-mbol.
+        w_ci_line-hbol = <w_manifest>-hbol.
+      ENDIF.
+
+      lv_first_row  = lines( re_output ) + 1.
+      lv_rec_qty_ci = 0.
+
+      LOOP AT im_transports ASSIGNING FIELD-SYMBOL(<w_transport>)
+           WHERE ci_no  = <w_line>-ci_no
+             AND ci_lno = <w_line>-ci_lno.
+        w_output             = w_ci_line.
+        w_output-mblnr       = <w_transport>-mblnr.
+        w_output-mjahr       = <w_transport>-mjahr.
+        w_output-zeile       = <w_transport>-zeile.
+        w_output-transportid = <w_transport>-transportid.
+
+        READ TABLE im_quantities ASSIGNING FIELD-SYMBOL(<w_quantity>)
+          WITH TABLE KEY mblnr = <w_transport>-mblnr
+                         mjahr = <w_transport>-mjahr
+                         zeile = <w_transport>-zeile.
+        IF sy-subrc = 0.
+          w_output-rec_qty         = <w_quantity>-menge.
+          w_output-tot_inv_val_rec = <w_transport>-price * <w_quantity>-menge.
+          lv_rec_qty_ci            = lv_rec_qty_ci + <w_quantity>-menge.
+        ENDIF.
+
+        APPEND w_output TO re_output.
+      ENDLOOP.
+
+      IF lines( re_output ) < lv_first_row.
+        APPEND w_ci_line TO re_output.
+      ENDIF.
+
+      ASSIGN re_output[ lv_first_row ] TO FIELD-SYMBOL(<w_first_row>).
+      <w_first_row>-po_qty       = po_qty_in_base_unit( <w_line> ).
+      <w_first_row>-inv_val      = <w_line>-qty * <w_line>-price.
+      <w_first_row>-pend_rec_qty = <w_first_row>-po_qty - lv_rec_qty_ci.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD po_qty_in_base_unit.
+    re_qty = COND #( WHEN im_line-umren <> 0
+                     THEN im_line-po_menge * im_line-umrez / im_line-umren
+                     ELSE im_line-po_menge ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+CLASS lcl_alv_view IMPLEMENTATION.
+
+  METHOD get_default_variant.
+    DATA(st_layout) = cl_salv_layout_service=>get_default_layout(
+                        s_key    = get_layout_key( )
+                        restrict = if_salv_c_layout=>restrict_none ).
+    re_variant = st_layout-layout.
+  ENDMETHOD.
+
+  METHOD select_variant.
+    DATA(st_layout) = cl_salv_layout_service=>f4_layouts(
+                        s_key    = get_layout_key( )
+                        restrict = if_salv_c_layout=>restrict_none ).
+    re_variant = COND #( WHEN st_layout-layout IS NOT INITIAL
+                         THEN st_layout-layout
+                         ELSE im_current ).
+  ENDMETHOD.
+
+  METHOD get_layout_key.
+    re_key-report = sy-repid.
+  ENDMETHOD.
+
+  METHOD display.
+    DATA rf_alv TYPE REF TO cl_salv_table.
+
+    cl_salv_table=>factory(
+      IMPORTING
+        r_salv_table = rf_alv
+      CHANGING
+        t_table      = ch_output ).
+
+    rf_alv->get_functions( )->set_all( abap_true ).
+
+    configure_layout( im_alv = rf_alv im_variant = im_variant ).
+    configure_display( rf_alv ).
+    configure_columns( rf_alv->get_columns( ) ).
+
+    rf_alv->display( ).
+  ENDMETHOD.
+
+  METHOD configure_layout.
+    DATA(rf_layout) = im_alv->get_layout( ).
+    rf_layout->set_key( get_layout_key( ) ).
+    rf_layout->set_save_restriction( if_salv_c_layout=>restrict_none ).
+    rf_layout->set_default( abap_true ).
+    IF im_variant IS NOT INITIAL.
+      rf_layout->set_initial_layout( im_variant ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD configure_display.
+    DATA(rf_display) = im_alv->get_display_settings( ).
+    rf_display->set_striped_pattern( abap_true ).
+    rf_display->set_list_header( CONV #( 'Commercial Invoice Manifest Status Report'(t01) ) ).
+  ENDMETHOD.
+
+  METHOD configure_columns.
+    DATA(t_settings) = VALUE ty_t_column_setting(
+      ( name = 'PO_QTY'          short = 'PO Qty'(c01)     medium = 'PO Quantity'(c02)
+        long = 'Purchase Order QTY'(c03)           qty_ref  = 'MEINS' )
+      ( name = 'REC_QTY'         short = 'Rec. Qty'(c04)   medium = 'Received QTY'(c05)
+        long = 'Received QTY'(c06)                 qty_ref  = 'MEINS' )
+      ( name = 'PEND_REC_QTY'    short = 'Pend. Qty'(c07)  medium = 'Pending Rec QTY'(c08)
+        long = 'Pending Received QTY'(c09)         qty_ref  = 'MEINS' )
+      ( name = 'INV_VAL'         short = 'Inv. Val'(c10)   medium = 'Invoice Value'(c11)
+        long = 'Invoice Value'(c12)                curr_ref = 'WAERS' )
+      ( name = 'TOT_INV_VAL_REC' short = 'Tot InvRec'(c13) medium = 'Tot Inv Val Rec'(c14)
+        long = 'Total Invoice Value Received'(c15) curr_ref = 'WAERS' ) ).
+
+    DATA(t_key_columns) = VALUE ty_t_fname( ( 'CI_NO' ) ( 'CI_LNO' ) ( 'MBLNR' ) ( 'MJAHR' ) ( 'ZEILE' ) ).
+
+    im_columns->set_optimize( abap_true ).
+
+    LOOP AT t_settings ASSIGNING FIELD-SYMBOL(<w_setting>).
+      DATA(rf_column) = im_columns->get_column( <w_setting>-name ).
+      rf_column->set_short_text( <w_setting>-short ).
+      rf_column->set_medium_text( <w_setting>-medium ).
+      rf_column->set_long_text( <w_setting>-long ).
+      IF <w_setting>-qty_ref IS NOT INITIAL.
+        rf_column->set_quantity_column( <w_setting>-qty_ref ).
+      ENDIF.
+      IF <w_setting>-curr_ref IS NOT INITIAL.
+        rf_column->set_currency_column( <w_setting>-curr_ref ).
+      ENDIF.
+    ENDLOOP.
+
+    LOOP AT t_key_columns ASSIGNING FIELD-SYMBOL(<lv_key_column>).
+      CAST cl_salv_column_table( im_columns->get_column( <lv_key_column> ) )->set_key( abap_true ).
+    ENDLOOP.
+    im_columns->set_key_fixation( abap_true ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+CLASS lcl_cim_status_report IMPLEMENTATION.
+
+  METHOD get_instance.
+    IF rf_instance IS NOT BOUND.
+      rf_instance = NEW #( ).
+    ENDIF.
+    re_instance = rf_instance.
+  ENDMETHOD.
+
+  METHOD set_default_layout.
+    p_vari = lcl_alv_view=>get_default_variant( ).
+  ENDMETHOD.
+
+  METHOD f4_layout.
+    p_vari = lcl_alv_view=>select_variant( p_vari ).
+  ENDMETHOD.
+
+  METHOD validate_selection.
+    " Validate only on Execute / Execute+Print / Background job
+    IF sscrfields-ucomm <> c_ucomm-execute       AND
+       sscrfields-ucomm <> c_ucomm-execute_print AND
+       sscrfields-ucomm <> c_ucomm-background.
+      RETURN.
+    ENDIF.
+
+    TRY.
+        lcl_cim_status_service=>check_selection( im_r_matnr = so_matnr[]
+                                                 im_r_hbol  = so_hbol[] ).
+      CATCH lcx_cim_report INTO DATA(rf_error).
+        MESSAGE rf_error TYPE 'E'.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD run.
+    " [] = body of the SELECT-OPTIONS table, not its header line
+    TRY.
+        DATA(t_output) = NEW lcl_cim_status_service( )->get_status( im_r_matnr = so_matnr[]
+                                                                    im_r_hbol  = so_hbol[] ).
+        NEW lcl_alv_view( )->display( EXPORTING im_variant = p_vari
+                                      CHANGING  ch_output  = t_output ).
+
+      " Type S + DISPLAY LIKE returns to the selection screen instead of ending the program
+      CATCH lcx_cim_report INTO DATA(rf_report_error).
+        MESSAGE rf_report_error TYPE 'S' DISPLAY LIKE rf_report_error->severity.
+      CATCH cx_salv_error INTO DATA(rf_salv_error).
+        MESSAGE rf_salv_error TYPE 'S' DISPLAY LIKE 'E'.
+    ENDTRY.
+  ENDMETHOD.
+
+ENDCLASS.
